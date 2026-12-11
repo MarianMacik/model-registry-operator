@@ -201,7 +201,7 @@ spec:
                 revision=$(jq -er '.git.revision | select(test("^[0-9a-f]{40}$"))' <<< "$trusted")
                 image=$(jq -er '.image' <<< "$trusted")
                 [[ ${source%.git} == https://github.com/MarianMacik/model-registry-operator ]]
-                [[ "$image" =~ ^quay[.]io/redhat-user-workloads/open-data-hub-tenant/poc-ai-hub-operator@sha256:[0-9a-f]{64}$ ]]
+                [[ "$image" =~ ^quay[.]io/redhat-user-workloads/open-data-hub-tenant/poc-ai-hub-operator-mmacik@sha256:[0-9a-f]{64}$ ]]
                 pr_revision=$(jq -er '.metadata.annotations["pac.test.appstudio.openshift.io/sha"]' <<< "$metadata")
                 [[ "$revision" == "$pr_revision" ]]
                 jq -jer '(.metadata.labels["pac.test.appstudio.openshift.io/pull-request"]
@@ -486,7 +486,7 @@ spec:
           steps:
             - name: wait-for-module-instance
               image: quay.io/konflux-ci/konflux-test:stable@sha256:09328e5f47da168ffe951ec9c4242cd6761e61e0a235df1bba3f5158e757446d
-              timeout: 2m20s
+              timeout: 5m
               volumeMounts:
                 - name: hcp-credentials
                   mountPath: /hcp
@@ -494,6 +494,8 @@ spec:
               env:
                 - name: KUBECONFIG
                   value: /hcp/kubeconfig
+                - name: MODULE_NAMESPACE
+                  value: $(params.module-namespace)
                 - name: MODULE_DEFINITION
                   value: $(workspaces.source.path)/repo/$(params.module-definition-path)
                 - name: MODULE_FIXTURE_PATH
@@ -510,10 +512,115 @@ spec:
                   | [(.[0:3] | join(".") | ascii_downcase), .[3]] | @tsv
                 ' <<< "$definition")
                 read -r resource instance_name <<< "$target"
+                module_name=$(jq -er '.metadata.name' <<< "$definition")
+                guest() { oc --request-timeout=10s -n "$MODULE_NAMESPACE" "$@"; }
+
+                dump_module_diagnostics() {
+                  local last_instance=${1:-} last_read_error=${2:-} pods pod
+                  echo >&2
+                  echo "===== ${resource} ${instance_name} diagnostics in namespace ${MODULE_NAMESPACE} =====" >&2
+
+                  echo "--- Module instance ---" >&2
+                  if [[ -n "$last_instance" ]]; then
+                    jq '{
+                      generation: .metadata.generation,
+                      observedGeneration: .status.observedGeneration,
+                      phase: .status.phase,
+                      conditions: [.status.conditions[]? | {type, status, reason, message}],
+                      status: (.status | del(.conditions))
+                    }' <<< "$last_instance" | head -c 8000 >&2 || true
+                    echo >&2
+                  else
+                    printf 'The instance could not be read; last error: %s\n' "$last_read_error" >&2
+                  fi
+
+                  echo "--- Release handshake ConfigMap odh-${module_name}-config ---" >&2
+                  if ! guest get configmap "odh-${module_name}-config" -o wide 2>/dev/null; then
+                    oc --request-timeout=10s get configmap "odh-${module_name}-config" --all-namespaces -o wide 2>/dev/null ||
+                      echo "ConfigMap odh-${module_name}-config not found." >&2
+                  fi
+
+                  echo "--- Namespace events, last 40 (oldest first) ---" >&2
+                  guest get events -o json 2>/dev/null |
+                    jq -r '[(.items // [])[]
+                      | {at: (.lastTimestamp // .eventTime // .metadata.creationTimestamp // ""),
+                         object: "\(.involvedObject.kind)/\(.involvedObject.name)",
+                         type, reason, count: (.count // 1), message}]
+                      | sort_by(.at) | .[-40:][]
+                      | "[\(.at)] \(.type) \(.object) \(.reason) (x\(.count)): \(.message)"' >&2 || echo '  (unavailable)' >&2
+
+                  echo "--- Deployments ---" >&2
+                  guest get deployments -o json 2>/dev/null |
+                    jq -r '(.items // [])[] | [
+                      .metadata.name,
+                      "generation=\(.metadata.generation)/\(.status.observedGeneration // "nil")",
+                      "replicas=\(.status.replicas // 0)/\(.spec.replicas // 0)",
+                      "ready=\(.status.readyReplicas // 0)",
+                      "available=\(.status.availableReplicas // 0)",
+                      "images=[\([.spec.template.spec.containers[]? | "\(.name)=\(.image)"] | join(", "))]",
+                      "pullSecrets=[\([.spec.template.spec.imagePullSecrets[]?.name] | join(", "))]",
+                      "conditions=\([(.status.conditions // [])[] | "\(.type)=\(.status)/\(.reason // "-")"] | join(","))"
+                    ] | join(" ")' >&2 || echo '  (unavailable)' >&2
+
+                  echo "--- ReplicaSets ---" >&2
+                  guest get replicasets -o json 2>/dev/null |
+                    jq -r '(.items // [])[] | [
+                      .metadata.name,
+                      "owner=\(.metadata.ownerReferences[0].kind // "-")/\(.metadata.ownerReferences[0].name // "-")",
+                      "replicas=\(.status.replicas // 0)",
+                      "ready=\(.status.readyReplicas // 0)",
+                      "available=\(.status.availableReplicas // 0)",
+                      "conditions=\([(.status.conditions // [])[] | "\(.type)=\(.status)/\(.reason // "-")"] | join(","))"
+                    ] | join(" ")' >&2 || echo '  (unavailable)' >&2
+
+                  echo "--- Pods ---" >&2
+                  pod_err=$(mktemp)
+                  if ! pods=$(guest get pods -o json 2>"$pod_err"); then
+                    printf 'Unable to list pods in %s: %s\n' "$MODULE_NAMESPACE" "$(head -c 400 "$pod_err")" >&2
+                    rm -f "$pod_err"
+                    return 0
+                  fi
+                  rm -f "$pod_err"
+                  if [[ -z "$pods" ]] || [[ $(jq '.items | length' <<< "$pods" 2>/dev/null || echo 0) == 0 ]]; then
+                    echo "No pods found in ${MODULE_NAMESPACE}." >&2
+                    return 0
+                  fi
+                  jq -r '(.items // [])[] | [
+                    .metadata.name,
+                    "phase=\(.status.phase)",
+                    "node=\(.spec.nodeName // "-")",
+                    "owner=\(.metadata.ownerReferences[0].kind // "-")/\(.metadata.ownerReferences[0].name // "-")",
+                    "conditions=\([(.status.conditions // [])[] | "\(.type)=\(.status)/\(.reason // "-")"] | join(","))",
+                    "containers=\([((.status.initContainerStatuses // []) + (.status.containerStatuses // []))[]
+                      | "\(.name):ready=\(.ready),restarts=\(.restartCount),state=\(.state | tojson)"] | join("; "))"
+                  ] | join(" ")' <<< "$pods" >&2 || echo '  (unavailable)' >&2
+
+                  echo "--- Logs from unhealthy pods (last 30 lines) ---" >&2
+                  while IFS= read -r pod; do
+                    [[ -n "$pod" ]] || continue
+                    printf '### %s\n' "$pod" >&2
+                    guest logs "$pod" --all-containers --tail=30 --prefix --limit-bytes=8192 2>&1 || true
+                    if jq -e --arg pod "$pod" '
+                      any((.items // [])[]; .metadata.name == $pod
+                        and any((.status.containerStatuses // [])[]; .restartCount > 0))
+                    ' <<< "$pods" >/dev/null; then
+                      printf '### %s (previous logs)\n' "$pod" >&2
+                      guest logs "$pod" --all-containers --previous --tail=20 --prefix --limit-bytes=8192 2>&1 || true
+                    fi
+                  done < <(jq -r '
+                    [(.items // [])[]
+                      | select(.status.phase != "Running"
+                          or any((.status.containerStatuses // [])[]; (.ready | not)))
+                      | .metadata.name] | .[0:3][]' <<< "$pods")
+                }
+
                 deadline=$((SECONDS + 120))
                 last_instance=
+                last_read_error=
+                err_file=$(mktemp)
+                trap 'rm -f "$err_file"' EXIT
                 while (( SECONDS < deadline )); do
-                  if instance=$(oc --request-timeout=8s get "$resource" "$instance_name" -o json); then
+                  if instance=$(oc --request-timeout=8s get "$resource" "$instance_name" -o json 2>"$err_file"); then
                     last_instance=$instance
                     if jq -e '
                       .metadata.generation as $generation
@@ -525,15 +632,13 @@ spec:
                       printf '%s %s is ready at its current generation.\n' "$resource" "$instance_name"
                       exit 0
                     fi
+                  else
+                    last_read_error=$(head -c 1000 "$err_file" || true)
                   fi
                   sleep 3
                 done
                 printf 'Timed out waiting for %s %s to reconcile.\n' "$resource" "$instance_name" >&2
-                if [[ -n "$last_instance" ]]; then
-                  jq '{generation: .metadata.generation, observedGeneration: .status.observedGeneration,
-                    phase: .status.phase, conditions: [.status.conditions[]? | {type, status, reason}]}' \
-                    <<< "$last_instance" >&2
-                fi
+                dump_module_diagnostics "$last_instance" "$last_read_error"
                 exit 1
             - name: run-core-tck
               image: $(params.platform-tools-image)

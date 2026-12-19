@@ -12,7 +12,7 @@ require (
 	github.com/opendatahub-io/odh-platform-utilities v0.6.0
 	github.com/opendatahub-io/odh-platform-utilities/framework v0.4.0
 	github.com/opendatahub-io/operator-chaos v0.0.0-20260521100204-4dab974d613c
-	github.com/openshift/api v0.0.0-20261002115817-f8795cdde518
+	github.com/openshift/api v0.0.0-20261218162120-4e7beddeee61
 	github.com/openshift/controller-runtime-common v0.0.0-20261026124434-bdfc411d93cd
 	github.com/spf13/cobra v1.10.2
 	istio.io/client-go v1.31.4
